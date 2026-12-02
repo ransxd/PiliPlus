@@ -206,7 +206,12 @@ abstract final class SettingBoxKey {
       blockUserID = 'blockUserID',
       blockToast = 'blockToast',
       blockServer = 'blockServer',
-      blockTrack = 'blockTrack';
+      blockTrack = 'blockTrack',
+      blockEnableSpeedUp = 'blockEnableSpeedUp',
+      blockSpeedUpRate = 'blockSpeedUpRate',
+      blockFollowOfficialMirrors = 'blockFollowOfficialMirrors',
+      blockMirrorServers = 'blockMirrorServers',
+      blockWhitelistedChannels = 'blockWhitelistedChannels';
 
   static const String enableShowDanmaku = 'enableShowDanmaku',
       enableShowLiveDanmaku = 'enableShowLiveDanmaku',

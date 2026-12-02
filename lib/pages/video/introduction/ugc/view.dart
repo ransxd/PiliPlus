@@ -3,7 +3,6 @@ import 'package:PiliPlus/common/constants.dart';
 import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/animated_height.dart';
 import 'package:PiliPlus/common/widgets/custom_icon.dart';
-import 'package:PiliPlus/common/widgets/dialog/dialog.dart';
 import 'package:PiliPlus/common/widgets/expandable.dart';
 import 'package:PiliPlus/common/widgets/gesture/tap_gesture_recognizer.dart';
 import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
@@ -13,7 +12,6 @@ import 'package:PiliPlus/common/widgets/scroll_physics.dart'
 import 'package:PiliPlus/common/widgets/selection_text.dart';
 import 'package:PiliPlus/common/widgets/stat/stat.dart';
 import 'package:PiliPlus/common/widgets/translucent_column.dart';
-import 'package:PiliPlus/http/sponsor_block.dart';
 import 'package:PiliPlus/models_new/video/video_ai_conclusion/model_result.dart';
 import 'package:PiliPlus/models_new/video/video_detail/data.dart';
 import 'package:PiliPlus/models_new/video/video_detail/desc_v2.dart';
@@ -599,38 +597,17 @@ class _UgcIntroPanelState extends State<UgcIntroPanel> {
                                 .firstMatch(matchStr)
                                 ?.group(1);
                             if (ytbId != null) {
-                              final bvid = videoDetailCtr.bvid;
-                              final cid = videoDetailCtr.cid.value;
-
-                              SmartDialog.showLoading();
-                              final hasPortVideo =
-                                  (await SponsorBlock.getPortVideo(
-                                    bvid: bvid,
-                                    cid: cid,
-                                  )).dataOrNull ==
-                                  ytbId;
-                              SmartDialog.dismiss();
-
-                              if (!mounted) return;
-                              final confirmed = await showConfirmDialog(
+                              await videoDetailCtr.showPortVideoDialog(
                                 context: context,
-                                title: const Text('空降助手：搬运视频同步'),
-                                content: Text(
-                                  '${hasPortVideo ? "" : "是否将"}该视频${hasPortVideo ? "已" : ""}绑定到此YouTube视频($ytbId)',
-                                ),
+                                bvid: videoDetailCtr.bvid,
+                                cid: videoDetailCtr.cid.value,
+                                videoDurationSec: (duration / 1000).round(),
+                                candidateYtbId: ytbId,
+                                sourceUrl: matchStr,
+                                onSegmentsUpdated:
+                                    videoDetailCtr.onReloadSponsorBlock,
                               );
-                              if (!hasPortVideo && confirmed) {
-                                final res = await SponsorBlock.postPortVideo(
-                                  bvid: bvid,
-                                  cid: cid,
-                                  ytbId: ytbId,
-                                  videoDuration: (duration / 1000).round(),
-                                );
-                                SmartDialog.showToast(
-                                  '提交搬运视频${res.isSuccess ? "成功" : "失败: $res"}',
-                                );
-                                return;
-                              }
+                              return;
                             }
                           }
                         }

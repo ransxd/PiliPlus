@@ -121,7 +121,14 @@ abstract final class Pref {
     final list = _setting.get(SettingBoxKey.blockSettings) as List?;
     if (list == null || list.length > SegmentType.values.length) {
       return SegmentType.values
-          .map((i) => Pair(first: i, second: SkipType.skipOnce))
+          .map(
+            (i) => Pair(
+              first: i,
+              second: i == SegmentType.sponsor
+                  ? SkipType.alwaysSkip
+                  : SkipType.skipOnce,
+            ),
+          )
           .toList();
     }
     return SegmentType.values
@@ -353,6 +360,66 @@ abstract final class Pref {
 
   static bool get blockTrack =>
       _setting.get(SettingBoxKey.blockTrack, defaultValue: !kDebugMode);
+
+  static bool get blockEnableSpeedUp =>
+      _setting.get(SettingBoxKey.blockEnableSpeedUp, defaultValue: false);
+
+  static double get blockSpeedUpRate =>
+      (_setting.get(SettingBoxKey.blockSpeedUpRate, defaultValue: 2.0) as num)
+          .toDouble()
+          .clamp(1.5, 16.0);
+
+  static bool get blockFollowOfficialMirrors => _setting.get(
+    SettingBoxKey.blockFollowOfficialMirrors,
+    defaultValue: true,
+  );
+
+  static List<String> get blockMirrorServers {
+    final raw = _setting.get(SettingBoxKey.blockMirrorServers);
+    if (raw is List) {
+      return raw
+          .map((e) => e.toString().trim().replaceAll(RegExp(r'/+$'), ''))
+          .where((e) => e.isNotEmpty)
+          .toList();
+    }
+    return <String>[];
+  }
+
+  static Map<String, String> get blockWhitelistedChannels {
+    final raw = _setting.get(SettingBoxKey.blockWhitelistedChannels);
+    if (raw is Map) {
+      return {
+        for (final e in raw.entries)
+          if (e.key != null && e.key.toString().isNotEmpty)
+            e.key.toString(): (e.value ?? '').toString(),
+      };
+    }
+    return <String, String>{};
+  }
+
+  static bool isBlockChannelWhitelisted(int? mid) {
+    if (mid == null || mid <= 0) return false;
+    final raw = _setting.get(SettingBoxKey.blockWhitelistedChannels);
+    if (raw is Map) {
+      return raw.containsKey(mid.toString());
+    }
+    return false;
+  }
+
+  static Future<void> setBlockChannelWhitelisted(
+    int mid,
+    String name, {
+    required bool whitelisted,
+  }) {
+    final map = blockWhitelistedChannels;
+    final key = mid.toString();
+    if (whitelisted) {
+      map[key] = name.isNotEmpty ? name : 'UP主 $key';
+    } else {
+      map.remove(key);
+    }
+    return _setting.put(SettingBoxKey.blockWhitelistedChannels, map);
+  }
 
   static bool get checkDynamic =>
       _setting.get(SettingBoxKey.checkDynamic, defaultValue: true);

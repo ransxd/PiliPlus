@@ -3,6 +3,7 @@ import 'package:PiliPlus/common/widgets/scaffold/simple_scaffold.dart';
 import 'package:PiliPlus/http/constants.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/sponsor_block.dart';
+import 'package:PiliPlus/http/sponsor_block_router.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
 import 'package:PiliPlus/models_new/sponsor_block/user_info.dart';
@@ -39,6 +40,11 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   bool _blockToast = Pref.blockToast;
   String _blockServer = Pref.blockServer;
   bool _blockTrack = Pref.blockTrack;
+  bool _enableSpeedUp = Pref.blockEnableSpeedUp;
+  double _speedUpRate = Pref.blockSpeedUpRate;
+  bool _followOfficialMirrors = Pref.blockFollowOfficialMirrors;
+  List<String> _mirrorServers = Pref.blockMirrorServers;
+  Map<String, String> _whitelistedChannels = Pref.blockWhitelistedChannels;
   final _serverStatus = Rxn<bool>();
   final _userInfo = LoadingState<UserInfo>.loading().obs;
 
@@ -127,6 +133,223 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
       );
     },
   );
+
+  Widget _enableSpeedUpItem(TextStyle titleStyle, TextStyle subTitleStyle) =>
+      Builder(
+        builder: (context) {
+          void update() {
+            setState(() {
+              _enableSpeedUp = !_enableSpeedUp;
+              setting.put(SettingBoxKey.blockEnableSpeedUp, _enableSpeedUp);
+            });
+          }
+
+          return ListTile(
+            dense: true,
+            onTap: update,
+            title: Text('倍速跳过片段', style: titleStyle),
+            subtitle: Text(
+              '以高倍速播放待跳过片段替代直接跳转（仅对跳过类片段生效）',
+              style: subTitleStyle,
+            ),
+            trailing: Transform.scale(
+              alignment: Alignment.centerRight,
+              scale: 0.8,
+              child: Switch(
+                value: _enableSpeedUp,
+                onChanged: (val) => update(),
+              ),
+            ),
+          );
+        },
+      );
+
+  Widget _speedUpRateItem(
+    ThemeData theme,
+    TextStyle titleStyle,
+    TextStyle subTitleStyle,
+  ) => ListTile(
+    dense: true,
+    enabled: _enableSpeedUp,
+    onTap: () {
+      var tempRate = _speedUpRate;
+      showDialog(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: Text('跳过倍速', style: titleStyle),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '${tempRate.toStringAsFixed(1)}x',
+                  style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.bold,
+                    color: theme.colorScheme.primary,
+                  ),
+                ),
+                Slider(
+                  value: tempRate,
+                  min: 1.5,
+                  max: 16.0,
+                  divisions: 29,
+                  label: '${tempRate.toStringAsFixed(1)}x',
+                  onChanged: (value) {
+                    setDialogState(() {
+                      tempRate = (value * 2).round() / 2;
+                    });
+                  },
+                ),
+                Wrap(
+                  spacing: 6,
+                  children: [2.0, 3.0, 4.0, 8.0, 16.0]
+                      .map(
+                        (preset) => ChoiceChip(
+                          label: Text('${preset.toInt()}x'),
+                          selected: (tempRate - preset).abs() < 0.01,
+                          onSelected: (_) {
+                            setDialogState(() {
+                              tempRate = preset;
+                            });
+                          },
+                        ),
+                      )
+                      .toList(),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: Get.back,
+                child: Text(
+                  '取消',
+                  style: TextStyle(color: theme.colorScheme.outline),
+                ),
+              ),
+              TextButton(
+                onPressed: () {
+                  Get.back();
+                  setState(() {
+                    _speedUpRate = tempRate;
+                    setting.put(SettingBoxKey.blockSpeedUpRate, _speedUpRate);
+                  });
+                },
+                child: const Text('确定'),
+              ),
+            ],
+          ),
+        ),
+      );
+    },
+    title: Text('跳过倍速', style: titleStyle),
+    subtitle: Text('设置倍速跳过时的播放倍速 (1.5x ~ 16x)', style: subTitleStyle),
+    trailing: Text(
+      '${_speedUpRate.toStringAsFixed(1)}x',
+      style: const TextStyle(fontSize: 13),
+    ),
+  );
+
+  Widget _whitelistItem(
+    ThemeData theme,
+    TextStyle titleStyle,
+    TextStyle subTitleStyle,
+  ) => ListTile(
+    dense: true,
+    onTap: _showWhitelistDialog,
+    title: Text('UP 主白名单', style: titleStyle),
+    subtitle: Text(
+      _whitelistedChannels.isEmpty
+          ? '未添加白名单（可在视频片段信息中添加）'
+          : '已添加 ${_whitelistedChannels.length} 位 UP 主',
+      style: subTitleStyle,
+    ),
+    trailing: const Icon(Icons.chevron_right, size: 20),
+  );
+
+  void _showWhitelistDialog() {
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          final entries = _whitelistedChannels.entries.toList();
+          return AlertDialog(
+            title: const Text('UP 主白名单'),
+            content: SizedBox(
+              width: double.maxFinite,
+              child: entries.isEmpty
+                  ? const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 16),
+                      child: Text('暂无白名单 UP 主。可在视频播放器的“片段信息”弹窗中添加。'),
+                    )
+                  : ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 320),
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: entries.length,
+                        itemBuilder: (context, index) {
+                          final entry = entries[index];
+                          return ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(entry.value),
+                            subtitle: Text('UID: ${entry.key}'),
+                            trailing: IconButton(
+                              tooltip: '移除',
+                              icon: const Icon(Icons.delete_outline, size: 20),
+                              onPressed: () async {
+                                final mid = int.tryParse(entry.key);
+                                if (mid != null) {
+                                  await Pref.setBlockChannelWhitelisted(
+                                    mid,
+                                    entry.value,
+                                    whitelisted: false,
+                                  );
+                                } else {
+                                  final map = Pref.blockWhitelistedChannels
+                                    ..remove(entry.key);
+                                  await setting.put(
+                                    SettingBoxKey.blockWhitelistedChannels,
+                                    map,
+                                  );
+                                }
+                                setState(() {
+                                  _whitelistedChannels =
+                                      Pref.blockWhitelistedChannels;
+                                });
+                                setDialogState(() {});
+                              },
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+            ),
+            actions: [
+              if (entries.isNotEmpty)
+                TextButton(
+                  onPressed: () async {
+                    await setting.put(
+                      SettingBoxKey.blockWhitelistedChannels,
+                      const <String, String>{},
+                    );
+                    setState(() {
+                      _whitelistedChannels = {};
+                    });
+                    setDialogState(() {});
+                  },
+                  child: const Text('清空'),
+                ),
+              TextButton(
+                onPressed: Get.back,
+                child: const Text('关闭'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
 
   Widget _aboutItem(TextStyle titleStyle, TextStyle subTitleStyle) => ListTile(
     dense: true,
@@ -304,6 +527,224 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     },
   );
 
+  Widget _followOfficialMirrorsItem(
+    TextStyle titleStyle,
+    TextStyle subTitleStyle,
+  ) => ListTile(
+    dense: true,
+    onTap: () {
+      setState(() {
+        _followOfficialMirrors = !_followOfficialMirrors;
+        setting.put(
+          SettingBoxKey.blockFollowOfficialMirrors,
+          _followOfficialMirrors,
+        );
+      });
+    },
+    title: Text('自动故障转移（官方镜像）', style: titleStyle),
+    subtitle: Text(
+      '主站不可用时自动切换至官方别名/镜像节点 (bsbsb.cc 等)',
+      style: subTitleStyle,
+    ),
+    trailing: Transform.scale(
+      alignment: Alignment.centerRight,
+      scale: 0.8,
+      child: Switch(
+        value: _followOfficialMirrors,
+        onChanged: (val) {
+          setState(() {
+            _followOfficialMirrors = val;
+            setting.put(
+              SettingBoxKey.blockFollowOfficialMirrors,
+              _followOfficialMirrors,
+            );
+          });
+        },
+      ),
+    ),
+  );
+
+  Widget _serverNodesItem(
+    ThemeData theme,
+    TextStyle titleStyle,
+    TextStyle subTitleStyle,
+  ) => ListTile(
+    dense: true,
+    onTap: () => _showServerNodesDialog(theme),
+    title: Text('节点状态与镜像管理', style: titleStyle),
+    subtitle: Text(
+      '共 ${SponsorBlock.serverAddresses.length} 个节点（点击检测或管理自定义镜像）',
+      style: subTitleStyle,
+    ),
+    trailing: const Icon(Icons.chevron_right, size: 20),
+  );
+
+  void _showServerNodesDialog(ThemeData theme) {
+    final mirrorInputCtr = TextEditingController();
+    var probing = false;
+    showDialog(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          final nodes = SponsorBlock.router.getStatusList(
+            SponsorBlock.serverAddresses,
+            primary: _blockServer,
+          );
+          return AlertDialog(
+            title: const Text('服务器节点与镜像'),
+            content: SizedBox(
+              width: double.maxFinite,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 240),
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: nodes.length,
+                      itemBuilder: (context, index) {
+                        final node = nodes[index];
+                        final isCustom = node.kind == ServerNodeKind.custom;
+                        final statusColor = switch (node.healthState) {
+                          ServerNodeHealthState.available =>
+                            theme.colorScheme.primary,
+                          ServerNodeHealthState.recovering => Colors.orange,
+                          ServerNodeHealthState.open => theme.colorScheme.error,
+                        };
+                        return ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            node.address,
+                            style: const TextStyle(fontSize: 13),
+                          ),
+                          subtitle: Text(
+                            '${node.kind.label} · ${node.healthState.label}${node.active ? ' · 当前优先' : ''}',
+                            style: TextStyle(fontSize: 12, color: statusColor),
+                          ),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                tooltip: '探测节点',
+                                icon: const Icon(Icons.network_check, size: 18),
+                                onPressed: probing
+                                    ? null
+                                    : () async {
+                                        setDialogState(() => probing = true);
+                                        final ok =
+                                            await SponsorBlock.probeServer(
+                                              node.address,
+                                            );
+                                        if (dialogContext.mounted) {
+                                          setDialogState(() => probing = false);
+                                        }
+                                        SmartDialog.showToast(
+                                          '${node.address}: ${ok ? '可用' : '不可用'}',
+                                        );
+                                      },
+                              ),
+                              if (isCustom)
+                                IconButton(
+                                  tooltip: '删除镜像',
+                                  icon: const Icon(
+                                    Icons.delete_outline,
+                                    size: 18,
+                                  ),
+                                  onPressed: () {
+                                    setState(() {
+                                      _mirrorServers = _mirrorServers
+                                          .where((e) => e != node.address)
+                                          .toList();
+                                      setting.put(
+                                        SettingBoxKey.blockMirrorServers,
+                                        _mirrorServers,
+                                      );
+                                    });
+                                    setDialogState(() {});
+                                  },
+                                ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: mirrorInputCtr,
+                          decoration: const InputDecoration(
+                            isDense: true,
+                            hintText: '添加自定义镜像 (https://...)',
+                          ),
+                          keyboardType: TextInputType.url,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.tonal(
+                        onPressed: () {
+                          final norm =
+                              SponsorBlockServerRouter.normalizeAddress(
+                                mirrorInputCtr.text,
+                              );
+                          if (!SponsorBlockServerRouter.isValidServerAddress(
+                            norm,
+                          )) {
+                            SmartDialog.showToast('请输入有效的 http/https 地址');
+                            return;
+                          }
+                          if (!_mirrorServers.contains(norm)) {
+                            setState(() {
+                              _mirrorServers = [..._mirrorServers, norm];
+                              setting.put(
+                                SettingBoxKey.blockMirrorServers,
+                                _mirrorServers,
+                              );
+                            });
+                            mirrorInputCtr.clear();
+                            setDialogState(() {});
+                          }
+                        },
+                        child: const Text('添加'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: probing
+                    ? null
+                    : () async {
+                        setDialogState(() => probing = true);
+                        for (final addr in SponsorBlock.serverAddresses) {
+                          await SponsorBlock.probeServer(addr);
+                        }
+                        if (dialogContext.mounted) {
+                          setDialogState(() => probing = false);
+                        }
+                        _checkServerStatus();
+                      },
+                child: const Text('全部检测'),
+              ),
+              TextButton(
+                onPressed: () {
+                  Get.back();
+                  mirrorInputCtr.dispose();
+                },
+                child: const Text('关闭'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
   Widget _blockServerItem(
     ThemeData theme,
     TextStyle titleStyle,
@@ -327,10 +768,14 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                 TextButton(
                   onPressed: () {
                     Get.back();
-                    _blockServer = HttpString.sponsorBlockBaseUrl;
-                    setting.put(SettingBoxKey.blockServer, _blockServer);
-                    AccountManager.blockServer = _blockServer;
-                    (context as Element).markNeedsBuild();
+                    setState(() {
+                      _blockServer = HttpString.sponsorBlockBaseUrl;
+                      setting.put(SettingBoxKey.blockServer, _blockServer);
+                      AccountManager.blockServer = _blockServer;
+                    });
+                    SponsorBlock.router.reset();
+                    _checkServerStatus();
+                    _getUserInfo();
                   },
                   child: const Text('重置'),
                 ),
@@ -345,13 +790,22 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                 ),
                 TextButton(
                   onPressed: () {
+                    final norm = SponsorBlockServerRouter.normalizeAddress(
+                      _textController.text,
+                    );
+                    if (!SponsorBlockServerRouter.isValidServerAddress(norm)) {
+                      SmartDialog.showToast('请输入有效的 http/https 地址');
+                      return;
+                    }
                     Get.back();
-                    _blockServer = _textController.text;
-                    setting.put(SettingBoxKey.blockServer, _blockServer);
-                    AccountManager.blockServer = _blockServer;
+                    setState(() {
+                      _blockServer = norm;
+                      setting.put(SettingBoxKey.blockServer, _blockServer);
+                      AccountManager.blockServer = _blockServer;
+                    });
+                    SponsorBlock.router.reset();
                     _checkServerStatus();
                     _getUserInfo();
-                    (context as Element).markNeedsBuild();
                   },
                   child: const Text('确定'),
                 ),
@@ -486,14 +940,34 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
         slivers: [
           dividerL,
           SliverToBoxAdapter(child: _serverStatusItem(theme, titleStyle)),
+          sliverDivider,
+          SliverToBoxAdapter(
+            child: _followOfficialMirrorsItem(titleStyle, subTitleStyle),
+          ),
+          sliverDivider,
+          SliverToBoxAdapter(
+            child: _serverNodesItem(theme, titleStyle, subTitleStyle),
+          ),
           dividerL,
           SliverToBoxAdapter(
             child: _blockLimitItem(theme, titleStyle, subTitleStyle),
           ),
           sliverDivider,
+          SliverToBoxAdapter(
+            child: _enableSpeedUpItem(titleStyle, subTitleStyle),
+          ),
+          sliverDivider,
+          SliverToBoxAdapter(
+            child: _speedUpRateItem(theme, titleStyle, subTitleStyle),
+          ),
+          sliverDivider,
           SliverToBoxAdapter(child: _blockToastItem(titleStyle)),
           sliverDivider,
           SliverToBoxAdapter(child: _blockTrackItem(titleStyle, subTitleStyle)),
+          sliverDivider,
+          SliverToBoxAdapter(
+            child: _whitelistItem(theme, titleStyle, subTitleStyle),
+          ),
           sliverDivider,
           SliverToBoxAdapter(
             child: _blockUserInfo(theme, titleStyle, subTitleStyle),

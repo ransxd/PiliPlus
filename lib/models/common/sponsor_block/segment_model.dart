@@ -1,3 +1,4 @@
+import 'package:PiliPlus/models/common/sponsor_block/action_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
 import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
@@ -10,24 +11,36 @@ class SegmentModel implements Comparable<SegmentModel> {
     required this.segmentType,
     required this.segment,
     required this.skipType,
+    this.actionType = ActionType.skip,
   });
   final String uuid;
   final SegmentType segmentType;
   final (int, int) segment;
   final SkipType skipType;
+  final ActionType actionType;
   bool hasSkipped = false;
+  bool manualCancelled = false;
 
-  factory SegmentModel.fromItemModel(
+  static SegmentModel? tryFromItemModel(
     SegmentItemModel model,
     BlockConfigMixin? config,
   ) {
-    final segmentType = SegmentType.values.byName(model.category);
+    final segmentType = SegmentType.safeFromName(model.category);
+    if (segmentType == null) return null;
     final segment = (model.segment[0], model.segment[1]);
+    final actionType =
+        ActionType.safeFromName(model.actionType) ??
+        (segment == const (0, 0)
+            ? ActionType.full
+            : segmentType.toActionType.first);
     SkipType skipType;
     if (config != null) {
       skipType = config.blockSettings[segmentType.index].second;
       if (skipType != SkipType.showOnly) {
-        if (segment.isEq || segment.length < config.blockLimit) {
+        if (actionType == ActionType.full ||
+            actionType == ActionType.poi ||
+            segment.isEq ||
+            segment.length < config.blockLimit) {
           skipType = SkipType.showOnly;
         }
       }
@@ -40,7 +53,15 @@ class SegmentModel implements Comparable<SegmentModel> {
       segmentType: segmentType,
       segment: segment,
       skipType: skipType,
+      actionType: actionType,
     );
+  }
+
+  factory SegmentModel.fromItemModel(
+    SegmentItemModel model,
+    BlockConfigMixin? config,
+  ) {
+    return tryFromItemModel(model, config)!;
   }
 
   @override

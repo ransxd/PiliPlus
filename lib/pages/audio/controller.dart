@@ -386,6 +386,9 @@ class AudioController extends GetxController
       play: false,
     );
     await onPlay();
+    if (enableSponsorBlock) {
+      initSkip();
+    }
     _start = null;
   }
 
@@ -829,6 +832,15 @@ class AudioController extends GetxController
 
   @override
   bool get preInitPlayer => true;
+
+  @override
+  double get currentPlaybackSpeed => speed;
+
+  @override
+  Future<void>? setPlaybackSpeed(double speed) {
+    setSpeed(speed);
+    return null;
+  }
 
   @override
   void onClose() {

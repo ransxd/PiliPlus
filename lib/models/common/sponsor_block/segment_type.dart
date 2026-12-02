@@ -128,6 +128,14 @@ enum SegmentType {
     this.color,
     this.toActionType,
   );
+
+  static SegmentType? safeFromName(String? name) {
+    if (name == null) return null;
+    for (final value in values) {
+      if (value.name == name) return value;
+    }
+    return null;
+  }
 }
 
 // List<SegmentType> _actionType2SegmentType(ActionType actionType) {
