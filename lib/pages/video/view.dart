@@ -449,6 +449,8 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
         !videoDetailController.isQuerying &&
         videoDetailController.videoUrl != null) {
       videoDetailController.playerInit();
+    } else if (videoDetailController.plPlayerController.enableBlock) {
+      videoDetailController.initSkip();
     }
   }
 
@@ -1494,7 +1496,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
           Positioned(
             left: 16,
             bottom: isFullScreen ? max(75, maxHeight * 0.25) : 75,
-            width: MediaQuery.textScalerOf(context).scale(120),
+            width: MediaQuery.textScalerOf(context).scale(160),
             child: AnimatedList(
               padding: EdgeInsets.zero,
               key: videoDetailController.listKey,

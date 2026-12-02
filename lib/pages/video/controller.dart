@@ -586,10 +586,66 @@ class VideoDetailController extends GetxController
       defaultST?.inMilliseconds ?? plPlayerController.positionInMilliseconds;
   @override
   Future<void> seekTo(Duration duration) => plPlayerController.seekTo(duration);
+  @override
+  int? get ownerMid {
+    if (isFileSource) return entry.ownerId;
+    if (isUgc) {
+      try {
+        return ugcIntroCtr.videoDetail.value.owner?.mid;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  @override
+  String? get ownerName {
+    if (isFileSource) return entry.ownerName;
+    if (isUgc) {
+      try {
+        return ugcIntroCtr.videoDetail.value.owner?.name;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  @override
+  bool get isPlayerManuallyMuted => plPlayerController.isMuted;
+  @override
+  void setSponsorMuted(bool muted) =>
+      plPlayerController.setSponsorMuted(muted);
+  @override
+  double get currentPlaybackSpeed => plPlayerController.playbackSpeed;
+  @override
+  Future<void> setPlaybackSpeed(double speed) =>
+      plPlayerController.setPlaybackSpeed(speed);
+  @override
+  Future<void> onReloadSponsorBlock() {
+    if (!isFileSource && plPlayerController.enableSponsorBlock && isBlock) {
+      return querySponsorBlock(bvid: bvid, cid: cid.value);
+    }
+    return Future.value();
+  }
 
   @override
   Widget buildItem(Object item, Animation<double> animation) {
     final theme = ThemeUtils.theme;
+    final String text;
+    if (item is SponsorUndoItem) {
+      if (item.speedUpRate != null) {
+        final rateText = item.speedUpRate! == item.speedUpRate!.roundToDouble()
+            ? item.speedUpRate!.toInt().toString()
+            : item.speedUpRate!.toStringAsFixed(1);
+        text = '${rateText}x加速 · 取消';
+      } else {
+        text = '已跳过${item.segment.segmentType.shortTitle} · 撤销';
+      }
+    } else if (item is SegmentModel) {
+      text = item.actionType == ActionType.mute
+          ? '静音: ${item.segmentType.shortTitle}'
+          : '跳过: ${item.segmentType.shortTitle}';
+    } else {
+      text = '上次看到第${(item as int) + 1}P，点击跳转';
+    }
     return Align(
       alignment: Alignment.centerLeft,
       child: SlideTransition(
@@ -614,9 +670,7 @@ class VideoDetailController extends GetxController
               textColor: theme.colorScheme.onSecondaryContainer,
               padding: const .symmetric(horizontal: 8, vertical: 4),
               fontSize: 14,
-              text: item is SegmentModel
-                  ? '跳过: ${item.segmentType.shortTitle}'
-                  : '上次看到第${(item as int) + 1}P，点击跳转',
+              text: text,
               onTap: (_) {
                 if (item is int) {
                   try {
@@ -628,8 +682,15 @@ class VideoDetailController extends GetxController
                     SmartDialog.showToast('跳转失败');
                   }
                   onRemoveItem(listData.indexOf(item), item);
+                } else if (item is SponsorUndoItem) {
+                  unskipSegment(item);
+                  onRemoveItem(listData.indexOf(item), item);
                 } else if (item is SegmentModel) {
-                  onSkip(item);
+                  if (item.actionType == ActionType.mute) {
+                    onManualMuteToggle(item);
+                  } else {
+                    onSkip(item);
+                  }
                   onRemoveItem(listData.indexOf(item), item);
                 }
               },

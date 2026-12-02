@@ -1272,6 +1272,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Timer? volumeTimer;
   bool volumeInterceptEventStream = false;
 
+  void setSponsorMuted(bool muted) {
+    _videoPlayerController?.setProperty('mute', muted ? 'yes' : 'no');
+  }
+
   final double maxVolume = PlatformUtils.isDesktop ? Pref.maxVolume : 1.0;
   Future<void> setVolume(double volume, {bool showIndicator = true}) async {
     if (this.volume.value != volume) {

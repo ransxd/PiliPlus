@@ -5,19 +5,34 @@ import 'package:PiliPlus/common/widgets/dialog/simple_dialog_option.dart';
 import 'package:PiliPlus/common/widgets/progress_bar/segment_progress_bar.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/sponsor_block.dart';
+import 'package:PiliPlus/models/common/sponsor_block/action_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
+import 'package:PiliPlus/models_new/sponsor_block/port_video.dart';
 import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
+import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:easy_debounce/easy_throttle.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 import 'package:material_design_icons_flutter/material_design_icons_flutter.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
+
+class SponsorUndoItem {
+  SponsorUndoItem({
+    required this.segment,
+    required this.unskipMs,
+    this.speedUpRate,
+  });
+
+  final SegmentModel segment;
+  final int unskipMs;
+  final double? speedUpRate;
+}
 
 mixin BlockConfigMixin {
   late final pgcSkipType = Pref.pgcSkipType;
@@ -27,6 +42,8 @@ mixin BlockConfigMixin {
   late final blockColor = Pref.blockColor;
   late final blockLimit = Pref.blockLimit * 1000;
   late final blockSettings = Pref.blockSettings;
+  late final enableSpeedUp = Pref.blockEnableSpeedUp;
+  late final speedUpRate = Pref.blockSpeedUpRate;
   late final enableList = blockSettings
       .where((item) => item.second != SkipType.disable)
       .map((item) => item.first.name)
@@ -36,7 +53,6 @@ mixin BlockConfigMixin {
 }
 
 mixin BlockMixin on GetxController {
-  int? _lastBlockPos;
   BlockConfigMixin get blockConfig;
   StreamSubscription<Duration>? _blockListener;
   StreamSubscription<Duration>? get blockListener => _blockListener;
@@ -46,6 +62,21 @@ mixin BlockMixin on GetxController {
   Timer? _skipTimer;
   late final listKey = GlobalKey<AnimatedListState>();
   late final List<Object> listData = [];
+
+  bool _isSBMuted = false;
+  final Set<String> _activeMuteUuids = <String>{};
+  final Set<String> _trackedUuids = <String>{};
+
+  bool _isSpeedUpActive = false;
+  double? _speedUpOriginalRate;
+  double? _speedUpTargetRate;
+  int _speedUpStartMs = 0;
+  int _speedUpEndMs = 0;
+  List<SegmentModel> _speedUpSegments = const [];
+  SponsorUndoItem? _activeSpeedUpNotice;
+
+  String? _currentBvid;
+  int? _currentCid;
 
   RxString? get videoLabel => null;
   Player? get player;
@@ -59,13 +90,70 @@ mixin BlockMixin on GetxController {
   bool get isFileSource => false;
   late final isBlock = isUgc || !blockConfig.enablePgcSkip;
 
+  int? get ownerMid => null;
+  String? get ownerName => null;
+  bool get isChannelWhitelisted =>
+      isBlock && Pref.isBlockChannelWhitelisted(ownerMid);
+
+  bool get isPlayerManuallyMuted => false;
+  void setSponsorMuted(bool muted) =>
+      player?.setProperty('mute', muted ? 'yes' : 'no');
+  double get currentPlaybackSpeed => player?.state.rate ?? 1.0;
+  Future<void>? setPlaybackSpeed(double speed) => player?.setRate(speed);
+  int get videoDurationMs =>
+      timeLength ?? player?.state.duration.inMilliseconds ?? 0;
+
+  static double computeSpeedUpRate(double configuredRate, double currentRate) {
+    final safeCurrent = currentRate > 0 ? currentRate : 1.0;
+    if ((safeCurrent - configuredRate).abs() <= 0.05) {
+      return (safeCurrent + configuredRate).clamp(1.5, 16.0);
+    }
+    return math.max(configuredRate, safeCurrent).clamp(1.5, 16.0);
+  }
+
+  static ({int endMs, List<SegmentModel> segments}) computeMergedSkipEnd(
+    List<SegmentModel> sortedSegments,
+    int startIndex, {
+    int mergeGapMs = 500,
+  }) {
+    final first = sortedSegments[startIndex];
+    var endMs = first.segment.$2;
+    final merged = <SegmentModel>[first];
+    var changed = true;
+    while (changed) {
+      changed = false;
+      for (final candidate in sortedSegments) {
+        if (merged.contains(candidate)) continue;
+        if (candidate.actionType != ActionType.skip ||
+            candidate.manualCancelled) {
+          continue;
+        }
+        final autoEligible =
+            candidate.skipType == SkipType.alwaysSkip ||
+            (candidate.skipType == SkipType.skipOnce && !candidate.hasSkipped);
+        if (!autoEligible) continue;
+        if (candidate.segment.$1 <= endMs + mergeGapMs &&
+            candidate.segment.$2 > endMs) {
+          endMs = candidate.segment.$2;
+          merged.add(candidate);
+          changed = true;
+        }
+      }
+    }
+    return (endMs: endMs, segments: merged);
+  }
+
   Future<void> querySponsorBlock({
     required String bvid,
     required int cid,
   }) async {
+    _currentBvid = bvid;
+    _currentCid = cid;
     resetBlock();
 
     final result = await SponsorBlock.getSkipSegments(bvid: bvid, cid: cid);
+    if (isClosed) return;
+    if (_currentBvid != bvid || _currentCid != cid) return;
     switch (result) {
       case Success<List<SegmentItemModel>>(:final response):
         handleSBData(response);
@@ -79,52 +167,257 @@ mixin BlockMixin on GetxController {
 
   Future<void> initSkip() async {
     if (isClosed) return;
-    if (_segmentList.isNotEmpty) {
+    if (_segmentList.isNotEmpty && player != null) {
       _blockListener?.cancel();
-      await player?.stream.buffer.first;
-      if (isClosed) return;
-      _blockListener = player?.stream.position.listen(_onPosChanged);
+      _blockListener = player!.stream.position.listen(_onPosChanged);
+      _onPosChanged(player!.state.position);
     }
   }
 
+  bool get enableBlockToast => Pref.blockToast;
+  bool get enableBlockTrack => Pref.blockTrack;
+
+  void _trackViewed(SegmentModel item) {
+    if (isBlock && enableBlockTrack && item.uuid.isNotEmpty) {
+      if (_trackedUuids.add(item.uuid)) {
+        SponsorBlock.viewedVideoSponsorTime(item.uuid);
+      }
+    }
+  }
+
+  void _restoreMuteState() {
+    if (_isSBMuted) {
+      _isSBMuted = false;
+      _activeMuteUuids.clear();
+      if (!isPlayerManuallyMuted) {
+        setSponsorMuted(false);
+      }
+    }
+  }
+
+  void _removeSpeedUpNotice() {
+    final notice = _activeSpeedUpNotice;
+    if (notice != null) {
+      _activeSpeedUpNotice = null;
+      final idx = listData.indexOf(notice);
+      if (idx != -1) {
+        onRemoveItem(idx, notice);
+      }
+    }
+  }
+
+  Future<void> _deactivateSpeedUp({
+    required bool restoreRate,
+    bool markManualCancelled = false,
+  }) async {
+    if (!_isSpeedUpActive) return;
+    final originalRate = _speedUpOriginalRate;
+    final segments = _speedUpSegments;
+    _isSpeedUpActive = false;
+    _speedUpOriginalRate = null;
+    _speedUpTargetRate = null;
+    _speedUpStartMs = 0;
+    _speedUpEndMs = 0;
+    _speedUpSegments = const [];
+    _removeSpeedUpNotice();
+
+    if (markManualCancelled) {
+      for (final seg in segments) {
+        seg.manualCancelled = true;
+      }
+    }
+    if (restoreRate && originalRate != null) {
+      try {
+        await setPlaybackSpeed(originalRate);
+      } catch (e) {
+        if (kDebugMode) debugPrint('failed to restore speed: $e');
+      }
+    }
+  }
+
+  Future<void> _startSpeedUp(
+    List<SegmentModel> segments,
+    int startMs,
+    int endMs,
+  ) async {
+    if (_isSpeedUpActive) return;
+    final originalRate = currentPlaybackSpeed;
+    final targetRate = computeSpeedUpRate(
+      blockConfig.speedUpRate,
+      originalRate,
+    );
+
+    _isSpeedUpActive = true;
+    _speedUpOriginalRate = originalRate;
+    _speedUpTargetRate = targetRate;
+    _speedUpStartMs = startMs;
+    _speedUpEndMs = endMs;
+    _speedUpSegments = segments;
+
+    try {
+      await setPlaybackSpeed(targetRate);
+    } catch (e) {
+      if (kDebugMode) debugPrint('failed to set speedup rate: $e');
+      _isSpeedUpActive = false;
+      _speedUpOriginalRate = null;
+      _speedUpTargetRate = null;
+      _speedUpSegments = const [];
+      return;
+    }
+
+    if (autoPlay && enableBlockToast) {
+      _showBlockToast(
+        '正在以 ${targetRate}x 倍速跳过${segments.first.segmentType.shortTitle}片段',
+      );
+    }
+
+    final notice = SponsorUndoItem(
+      segment: segments.first,
+      unskipMs: startMs,
+      speedUpRate: targetRate,
+    );
+    _activeSpeedUpNotice = notice;
+    onAddItem(notice);
+  }
+
+  @visibleForTesting
+  void onPosChangedForTest(Duration position) => _onPosChanged(position);
+
+  @visibleForTesting
+  SegmentModel segmentForTest(int index) => _segmentList[index];
+
   void _onPosChanged(Duration position) {
-    final currentPos = position.inSeconds;
-    if (currentPos != _lastBlockPos) {
-      _lastBlockPos = currentPos;
-      final msPos = position.inMilliseconds;
-      for (SegmentModel item in _segmentList) {
-        // if (kDebugMode) {
-        //   debugPrint(
-        //       '${position.inSeconds},,${item.segment.first},,${item.segment.second},,${item.skipType.name},,${item.hasSkipped}');
-        // }
-        if (msPos >= item.segment.$1 && msPos < item.segment.$2) {
-          switch (item.skipType) {
-            case SkipType.alwaysSkip:
-              onSkip(item);
-              break;
-            case SkipType.skipOnce:
-              if (!item.hasSkipped) {
-                item.hasSkipped = true;
-                onSkip(item);
-              }
-              break;
-            case SkipType.skipManually:
-              if (!item.hasSkipped) {
-                item.hasSkipped = true;
-                onAddItem(item);
-              }
-              break;
-            default:
-              break;
+    if (isClosed) return;
+    if (isChannelWhitelisted) {
+      _restoreMuteState();
+      if (_isSpeedUpActive) {
+        _deactivateSpeedUp(restoreRate: true);
+      }
+      return;
+    }
+
+    final msPos = position.inMilliseconds;
+
+    // Reset manual cancellation and skipManually visibility once user leaves segment range.
+    for (final item in _segmentList) {
+      if (msPos < item.segment.$1 - 300 || msPos >= item.segment.$2 + 500) {
+        item.manualCancelled = false;
+      }
+      if (item.skipType == SkipType.skipManually &&
+          (msPos < item.segment.$1 || msPos >= item.segment.$2)) {
+        item.hasSkipped = false;
+      }
+    }
+
+    // 1. Handle active speed-up session.
+    if (_isSpeedUpActive) {
+      final targetRate = _speedUpTargetRate;
+      if (targetRate != null &&
+          (currentPlaybackSpeed - targetRate).abs() > 0.12) {
+        // User manually changed playback rate externally; keep user's choice.
+        _deactivateSpeedUp(restoreRate: false, markManualCancelled: true);
+      } else if (msPos >= _speedUpEndMs - 50) {
+        final completedSegments = _speedUpSegments;
+        _deactivateSpeedUp(restoreRate: true).then((_) {
+          for (final seg in completedSegments) {
+            if (seg.skipType == SkipType.skipOnce) {
+              seg.hasSkipped = true;
+            }
+            _trackViewed(seg);
           }
-          break;
-        } else {
-          switch (item.skipType) {
-            case .skipManually:
-              item.hasSkipped = false;
-            default:
+        });
+      } else if (msPos < _speedUpStartMs - 300 ||
+          msPos > _speedUpEndMs + 1000) {
+        _deactivateSpeedUp(restoreRate: true, markManualCancelled: true);
+      }
+    }
+
+    // 2. Handle ActionType.mute segments independently (supports concurrent/nested mute).
+    SegmentModel? activeAutoMute;
+    for (final item in _segmentList) {
+      if (item.actionType != ActionType.mute) continue;
+      final inside = msPos >= item.segment.$1 && msPos < item.segment.$2;
+      if (!inside) {
+        _activeMuteUuids.remove(item.uuid);
+        continue;
+      }
+      if (item.manualCancelled) {
+        _activeMuteUuids.remove(item.uuid);
+        continue;
+      }
+      switch (item.skipType) {
+        case SkipType.alwaysSkip:
+          activeAutoMute ??= item;
+        case SkipType.skipOnce:
+          if (!item.hasSkipped || _activeMuteUuids.contains(item.uuid)) {
+            item.hasSkipped = true;
+            _activeMuteUuids.add(item.uuid);
+            activeAutoMute ??= item;
           }
+        case SkipType.skipManually:
+          if (!item.hasSkipped) {
+            item.hasSkipped = true;
+            onAddItem(item);
+          }
+        default:
+      }
+    }
+
+    if (activeAutoMute != null) {
+      if (!_isSBMuted) {
+        _isSBMuted = true;
+        setSponsorMuted(true);
+        if (autoPlay && enableBlockToast) {
+          _showBlockToast('已静音${activeAutoMute.segmentType.shortTitle}片段');
         }
+        _trackViewed(activeAutoMute);
+      }
+    } else if (_isSBMuted) {
+      _restoreMuteState();
+      if (autoPlay && enableBlockToast) {
+        _showBlockToast('已恢复声音');
+      }
+    }
+
+    // 3. Handle ActionType.skip segments when not currently in a speed-up session.
+    if (_isSpeedUpActive) return;
+
+    for (int i = 0; i < _segmentList.length; i++) {
+      final item = _segmentList[i];
+      if (item.actionType != ActionType.skip) continue;
+      if (msPos < item.segment.$1 || msPos >= item.segment.$2) continue;
+
+      switch (item.skipType) {
+        case SkipType.alwaysSkip:
+        case SkipType.skipOnce:
+          if (item.manualCancelled) continue;
+          if (item.skipType == SkipType.skipOnce && item.hasSkipped) continue;
+          final merged = computeMergedSkipEnd(_segmentList, i);
+          final durMs = videoDurationMs;
+          final targetMs = durMs > 0 && merged.endMs > durMs
+              ? durMs
+              : merged.endMs;
+          if (blockConfig.enableSpeedUp && (targetMs - msPos) >= 500) {
+            _startSpeedUp(merged.segments, msPos, targetMs);
+          } else {
+            for (final seg in merged.segments) {
+              seg.hasSkipped = true;
+            }
+            onSkip(
+              item,
+              targetMs: targetMs,
+              unskipMs: msPos,
+              mergedSegments: merged.segments,
+            );
+          }
+          return;
+        case SkipType.skipManually:
+          if (!item.hasSkipped) {
+            item.hasSkipped = true;
+            onAddItem(item);
+          }
+          return;
+        default:
       }
     }
   }
@@ -134,45 +427,43 @@ mixin BlockMixin on GetxController {
 
     if (list.isNotEmpty) {
       try {
-        final duration = list.first.videoDuration ?? timeLength!;
-        // segmentList
-        _segmentList.addAll(
-          list
-              .where(
-                (item) =>
-                    blockConfig.enableList.contains(item.category) &&
-                    item.segment[1] >= item.segment[0],
-              )
-              .map(
-                (item) {
-                  final segmentModel = SegmentModel.fromItemModel(
-                    item,
-                    isBlock ? blockConfig : null,
-                  );
-                  if (segmentModel.segment == const (0, 0)) {
-                    videoLabel?.value +=
-                        '${videoLabel!.value.isNotEmpty ? '/' : ''}${segmentModel.segmentType.title}';
-                  }
-
-                  return segmentModel;
-                },
-              ),
-        );
-
-        // _segmentProgressList
-        segmentProgressList.addAll(
-          _segmentList.map((e) {
-            double start = (e.segment.$1 / duration).clamp(0.0, 1.0);
-            double end = (e.segment.$2 / duration).clamp(0.0, 1.0);
-            return Segment(
-              start: start,
-              end: end,
-              color: blockConfig._getColor(e.segmentType),
+        final duration = list.first.videoDuration ?? timeLength;
+        for (final item in list) {
+          if (blockConfig.enableList.contains(item.category) &&
+              item.segment.length >= 2 &&
+              item.segment[1] >= item.segment[0]) {
+            final segmentModel = SegmentModel.tryFromItemModel(
+              item,
+              isBlock ? blockConfig : null,
             );
-          }),
-        );
+            if (segmentModel == null) continue;
+            if (segmentModel.segment == const (0, 0) && videoLabel != null) {
+              final label = videoLabel!;
+              label.value +=
+                  '${label.value.isNotEmpty ? '/' : ''}${segmentModel.segmentType.title}';
+            }
+            _segmentList.add(segmentModel);
+          }
+        }
+        _segmentList.sort();
 
-        if (_blockListener == null && (autoPlay || preInitPlayer)) {
+        if (duration != null && duration > 0) {
+          segmentProgressList.addAll(
+            _segmentList.map((e) {
+              final start = (e.segment.$1 / duration).clamp(0.0, 1.0);
+              final end = (e.segment.$2 / duration).clamp(0.0, 1.0);
+              return Segment(
+                start: start,
+                end: end,
+                color: blockConfig._getColor(e.segmentType),
+              );
+            }),
+          );
+        }
+
+        if (_blockListener == null &&
+            player != null &&
+            (autoPlay || preInitPlayer)) {
           initSkip();
         }
       } catch (e) {
@@ -182,6 +473,7 @@ mixin BlockMixin on GetxController {
   }
 
   void onAddItem(Object item) {
+    if (listKey.currentState == null) return;
     if (listData.contains(item)) return;
     listData.insert(0, item);
     listKey.currentState?.insertItem(0);
@@ -193,11 +485,13 @@ mixin BlockMixin on GetxController {
   }
 
   void onRemoveItem(int index, Object item) {
+    if (index < 0 || index >= listData.length) return;
     EasyThrottle.throttle(
       'onRemoveItem',
       const Duration(milliseconds: 500),
       () {
         try {
+          if (index < 0 || index >= listData.length) return;
           listData.removeAt(index);
           if (listData.isEmpty) {
             _stopSkipTimer();
@@ -223,20 +517,40 @@ mixin BlockMixin on GetxController {
 
   Future<void>? seekTo(Duration duration);
 
-  void _skipToast(SegmentModel item) {
-    if (autoPlay && Pref.blockToast) {
+  void _skipToast(
+    SegmentModel item, {
+    List<SegmentModel>? mergedSegments,
+  }) {
+    if (autoPlay && enableBlockToast) {
       _showBlockToast('已跳过${item.segmentType.shortTitle}片段');
     }
-    if (isBlock && Pref.blockTrack) {
-      SponsorBlock.viewedVideoSponsorTime(item.uuid);
+    if (mergedSegments != null) {
+      for (final seg in mergedSegments) {
+        _trackViewed(seg);
+      }
+    } else {
+      _trackViewed(item);
     }
   }
 
-  Future<void> onSkip(SegmentModel item, {bool isSkip = true}) async {
+  Future<void> onSkip(
+    SegmentModel item, {
+    bool isSkip = true,
+    int? targetMs,
+    int? unskipMs,
+    List<SegmentModel>? mergedSegments,
+  }) async {
+    final destMs = targetMs ?? item.segment.$2;
     try {
-      await seekTo(Duration(milliseconds: item.segment.$2));
+      await seekTo(Duration(milliseconds: destMs));
       if (isSkip) {
-        _skipToast(item);
+        _skipToast(item, mergedSegments: mergedSegments);
+        if (unskipMs != null &&
+            item.actionType == ActionType.skip &&
+            (item.skipType == SkipType.alwaysSkip ||
+                item.skipType == SkipType.skipOnce)) {
+          onAddItem(SponsorUndoItem(segment: item, unskipMs: unskipMs));
+        }
       } else {
         _showBlockToast('已跳至${item.segmentType.shortTitle}');
       }
@@ -250,7 +564,33 @@ mixin BlockMixin on GetxController {
     }
   }
 
+  Future<void> unskipSegment(SponsorUndoItem undoItem) async {
+    if (undoItem.speedUpRate != null) {
+      await _deactivateSpeedUp(restoreRate: true, markManualCancelled: true);
+      _showBlockToast('已取消倍速跳过');
+      return;
+    }
+    undoItem.segment.manualCancelled = true;
+    await seekTo(Duration(milliseconds: undoItem.unskipMs));
+    _showBlockToast('已撤销跳过');
+  }
+
+  void onManualMuteToggle(SegmentModel item) {
+    if (_isSBMuted) {
+      item.manualCancelled = true;
+      _restoreMuteState();
+      _showBlockToast('已取消静音');
+    } else {
+      _isSBMuted = true;
+      _activeMuteUuids.add(item.uuid);
+      setSponsorMuted(true);
+      _showBlockToast('已静音${item.segmentType.shortTitle}片段');
+      _trackViewed(item);
+    }
+  }
+
   void _showBlockToast(String msg) {
+    if (!enableBlockToast) return;
     SmartDialog.showToast(
       msg,
       alignment: isFullScreen ? const Alignment(0, 0.7) : null,
@@ -345,93 +685,338 @@ mixin BlockMixin on GetxController {
     );
   }
 
+  Future<void> showPortVideoDialog({
+    required BuildContext context,
+    required String bvid,
+    required int cid,
+    required int videoDurationSec,
+    String? candidateYtbId,
+    String? sourceUrl,
+    VoidCallback? onSegmentsUpdated,
+  }) async {
+    SmartDialog.showLoading();
+    final res = await SponsorBlock.getPortVideo(bvid: bvid, cid: cid);
+    SmartDialog.dismiss();
+
+    if (!context.mounted) return;
+
+    if (res case Success<PortVideoModel>(:final response)) {
+      await _showBoundPortVideoDialog(
+        context: context,
+        portVideo: response,
+        bvid: bvid,
+        cid: cid,
+        sourceUrl: sourceUrl,
+        onSegmentsUpdated: onSegmentsUpdated,
+      );
+      return;
+    }
+
+    if (res case Error(:final code) when code == 404) {
+      if (candidateYtbId == null || candidateYtbId.isEmpty) {
+        SmartDialog.showToast('当前视频暂未绑定搬运源');
+        return;
+      }
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('空降助手：搬运视频同步'),
+          content: Text('是否将该视频绑定到此 YouTube 视频 ($candidateYtbId)？'),
+          actions: [
+            if (sourceUrl != null)
+              TextButton(
+                onPressed: () {
+                  Get.back(result: false);
+                  PageUtils.handleWebview(sourceUrl);
+                },
+                child: const Text('打开链接'),
+              ),
+            TextButton(
+              onPressed: () => Get.back(result: false),
+              child: Text(
+                '取消',
+                style: TextStyle(color: ColorScheme.of(context).outline),
+              ),
+            ),
+            TextButton(
+              onPressed: () => Get.back(result: true),
+              child: const Text('确认绑定'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed == true) {
+        SmartDialog.showLoading();
+        final postRes = await SponsorBlock.postPortVideo(
+          bvid: bvid,
+          cid: cid,
+          ytbId: candidateYtbId,
+          videoDuration: videoDurationSec,
+        );
+        SmartDialog.dismiss();
+        if (postRes.isSuccess) {
+          SmartDialog.showToast('提交搬运视频成功');
+          onSegmentsUpdated?.call();
+        } else {
+          SmartDialog.showToast('提交搬运视频失败: $postRes');
+        }
+      }
+      return;
+    }
+
+    SmartDialog.showToast('查询搬运视频失败: $res');
+  }
+
+  Future<void> _showBoundPortVideoDialog({
+    required BuildContext context,
+    required PortVideoModel portVideo,
+    required String bvid,
+    required int cid,
+    String? sourceUrl,
+    VoidCallback? onSegmentsUpdated,
+  }) {
+    final ytbUrl = 'https://www.youtube.com/watch?v=${portVideo.ytbId}';
+    return showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('空降助手：搬运视频信息'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: 8,
+          children: [
+            SelectableText('YouTube ID: ${portVideo.ytbId}'),
+            Text(
+              '投票数: ${portVideo.votes}${portVideo.locked ? '（已锁定）' : ''}',
+              style: TextStyle(
+                color: ColorScheme.of(dialogContext).outline,
+                fontSize: 13,
+              ),
+            ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final r = await SponsorBlock.votePortVideo(
+                      uuid: portVideo.uuid,
+                      bvid: bvid,
+                      type: 1,
+                    );
+                    SmartDialog.showToast(
+                      r.isSuccess ? '赞成投票成功' : '投票失败: $r',
+                    );
+                  },
+                  icon: const Icon(Icons.thumb_up_outlined, size: 16),
+                  label: const Text('赞成'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final r = await SponsorBlock.votePortVideo(
+                      uuid: portVideo.uuid,
+                      bvid: bvid,
+                      type: 0,
+                    );
+                    SmartDialog.showToast(
+                      r.isSuccess ? '反对投票成功' : '投票失败: $r',
+                    );
+                  },
+                  icon: const Icon(Icons.thumb_down_outlined, size: 16),
+                  label: const Text('反对'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    SmartDialog.showLoading();
+                    final r = await SponsorBlock.updatePortedSegments(
+                      bvid: bvid,
+                      cid: cid,
+                      uuid: portVideo.uuid,
+                    );
+                    SmartDialog.dismiss();
+                    if (r.isSuccess) {
+                      SmartDialog.showToast('同步搬运片段成功');
+                      if (dialogContext.mounted) {
+                        Get.back();
+                      }
+                      onSegmentsUpdated?.call();
+                    } else {
+                      SmartDialog.showToast('同步失败: $r');
+                    }
+                  },
+                  icon: const Icon(Icons.sync, size: 16),
+                  label: const Text('同步片段'),
+                ),
+              ],
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Get.back();
+              PageUtils.handleWebview(sourceUrl ?? ytbUrl);
+            },
+            child: const Text('打开原视频'),
+          ),
+          TextButton(
+            onPressed: Get.back,
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> onReloadSponsorBlock() async {}
+
   void showSBDetail() {
+    final mid = ownerMid;
+    final upName = ownerName;
+    final canWhitelist = isBlock && mid != null && mid > 0;
+    final bvid = _currentBvid;
+    final cid = _currentCid;
     showDialog(
       context: Get.context!,
       builder: (context) => SimpleDialog(
         clipBehavior: .hardEdge,
         contentPadding: const .symmetric(vertical: 10),
-        children: _segmentList
-            .map(
-              (item) => ListTile(
-                onTap: () {
-                  Get.back();
-                  if (isBlock) {
-                    _showVoteDialog(item);
-                  }
-                },
-                dense: true,
-                title: Text.rich(
-                  TextSpan(
-                    children: [
-                      WidgetSpan(
-                        alignment: PlaceholderAlignment.middle,
-                        child: Container(
-                          height: 10,
-                          width: 10,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: blockConfig._getColor(item.segmentType),
-                          ),
-                        ),
-                        style: const TextStyle(fontSize: 14, height: 1),
-                      ),
-                      TextSpan(
-                        text: ' ${item.segmentType.title}',
-                        style: const TextStyle(fontSize: 14, height: 1),
-                      ),
-                    ],
+        children: [
+          if (canWhitelist)
+            Builder(
+              builder: (tileContext) {
+                final whitelisted = Pref.isBlockChannelWhitelisted(mid);
+                return ListTile(
+                  dense: true,
+                  leading: Icon(
+                    whitelisted
+                        ? Icons.verified_user
+                        : Icons.verified_user_outlined,
+                    size: 20,
                   ),
-                ),
-                contentPadding: const EdgeInsets.only(left: 16, right: 8),
-                subtitle: Text(
-                  '${DurationUtils.formatDuration(item.segment.$1 / 1000)} 至 ${DurationUtils.formatDuration(item.segment.$2 / 1000)}',
-                  style: const TextStyle(fontSize: 13),
-                ),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
+                  title: Text(
+                    whitelisted ? '已加入白名单（点击移除）' : '将该 UP 主加入白名单',
+                    style: const TextStyle(fontSize: 14),
+                  ),
+                  subtitle: upName != null && upName.isNotEmpty
+                      ? Text(upName, style: const TextStyle(fontSize: 12))
+                      : null,
+                  onTap: () async {
+                    final next = !whitelisted;
+                    await Pref.setBlockChannelWhitelisted(
+                      mid,
+                      upName ?? '',
+                      whitelisted: next,
+                    );
+                    SmartDialog.showToast(next ? '已将该 UP 主加入白名单' : '已移出白名单');
+                    if (next) {
+                      _restoreMuteState();
+                      await _deactivateSpeedUp(restoreRate: true);
+                    }
+                    if (tileContext.mounted) {
+                      (tileContext as Element).markNeedsBuild();
+                    }
+                  },
+                );
+              },
+            ),
+          if (isUgc && isBlock && bvid != null && cid != null)
+            ListTile(
+              dense: true,
+              leading: const Icon(Icons.link, size: 20),
+              title: const Text('搬运视频绑定信息', style: TextStyle(fontSize: 14)),
+              onTap: () {
+                Get.back();
+                showPortVideoDialog(
+                  context: Get.context!,
+                  bvid: bvid,
+                  cid: cid,
+                  videoDurationSec: (videoDurationMs / 1000).round(),
+                  onSegmentsUpdated: onReloadSponsorBlock,
+                );
+              },
+            ),
+          ..._segmentList.map(
+            (item) => ListTile(
+              onTap: () {
+                Get.back();
+                if (isBlock) {
+                  _showVoteDialog(item);
+                }
+              },
+              dense: true,
+              title: Text.rich(
+                TextSpan(
                   children: [
-                    Text(
-                      item.skipType.label,
-                      style: const TextStyle(fontSize: 13),
-                    ),
-                    if (item.segment.$2 != 0)
-                      SizedBox(
-                        width: 36,
-                        height: 36,
-                        child: IconButton(
-                          tooltip: item.skipType == SkipType.showOnly
-                              ? '跳至此片段'
-                              : '跳过此片段',
-                          onPressed: () {
-                            Get.back();
-                            onSkip(
-                              item,
-                              isSkip: item.skipType != SkipType.showOnly,
-                            );
-                          },
-                          style: IconButton.styleFrom(
-                            padding: EdgeInsets.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                          icon: Icon(
-                            item.skipType == SkipType.showOnly
-                                ? Icons.my_location
-                                : MdiIcons.debugStepOver,
-                            size: 18,
-                            color: ColorScheme.of(
-                              context,
-                            ).onSurface.withValues(alpha: 0.7),
-                          ),
+                    WidgetSpan(
+                      alignment: PlaceholderAlignment.middle,
+                      child: Container(
+                        height: 10,
+                        width: 10,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: blockConfig._getColor(item.segmentType),
                         ),
-                      )
-                    else
-                      const SizedBox(width: 10),
+                      ),
+                      style: const TextStyle(fontSize: 14, height: 1),
+                    ),
+                    TextSpan(
+                      text:
+                          ' ${item.segmentType.title}${item.actionType == ActionType.mute ? ' [${item.actionType.title}]' : ''}',
+                      style: const TextStyle(fontSize: 14, height: 1),
+                    ),
                   ],
                 ),
               ),
-            )
-            .toList(),
+              contentPadding: const EdgeInsets.only(left: 16, right: 8),
+              subtitle: Text(
+                '${DurationUtils.formatDuration(item.segment.$1 / 1000)} 至 ${DurationUtils.formatDuration(item.segment.$2 / 1000)}',
+                style: const TextStyle(fontSize: 13),
+              ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    item.skipType.label,
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                  if (item.segment.$2 != 0)
+                    SizedBox(
+                      width: 36,
+                      height: 36,
+                      child: IconButton(
+                        tooltip: item.skipType == SkipType.showOnly
+                            ? '跳至此片段'
+                            : '跳过此片段',
+                        onPressed: () {
+                          Get.back();
+                          onSkip(
+                            item,
+                            isSkip: item.skipType != SkipType.showOnly,
+                          );
+                        },
+                        style: IconButton.styleFrom(
+                          padding: EdgeInsets.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        icon: Icon(
+                          item.skipType == SkipType.showOnly
+                              ? Icons.my_location
+                              : MdiIcons.debugStepOver,
+                          size: 18,
+                          color: ColorScheme.of(
+                            context,
+                          ).onSurface.withValues(alpha: 0.7),
+                        ),
+                      ),
+                    )
+                  else
+                    const SizedBox(width: 10),
+                ],
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -441,22 +1026,28 @@ mixin BlockMixin on GetxController {
       _blockListener!.cancel();
       _blockListener = null;
     }
+    _restoreMuteState();
+    _deactivateSpeedUp(restoreRate: true);
   }
 
   void resetBlock() {
     cancelBlockListener();
-    _lastBlockPos = null;
     videoLabel?.value = '';
     _segmentList.clear();
     segmentProgressList.clear();
+    _trackedUuids.clear();
+    _activeMuteUuids.clear();
   }
 
   Duration? getFirstSegment([int pos = 0]) {
-    for (var i in _segmentList..sort()) {
+    if (isChannelWhitelisted) return null;
+    final initialPos = pos;
+    for (final i in _segmentList..sort()) {
+      if (i.actionType != ActionType.skip) continue;
       final (start, end) = i.segment;
       if (start == end) {
         continue;
-      } else if (start - pos < 100) {
+      } else if (start - pos < 100 && end > pos) {
         if (switch (i.skipType) {
           .alwaysSkip => true,
           .skipOnce => !i.hasSkipped,
@@ -464,13 +1055,13 @@ mixin BlockMixin on GetxController {
         }) {
           _skipToast(i);
           i.hasSkipped = true;
-          pos = math.max(pos, i.segment.$2);
+          pos = math.max(pos, end);
         }
-      } else {
+      } else if (start - pos >= 100) {
         break;
       }
     }
-    if (pos != 0) {
+    if (pos != initialPos) {
       return Duration(milliseconds: pos);
     }
     return null;

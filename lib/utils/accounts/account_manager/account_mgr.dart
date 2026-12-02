@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:PiliPlus/http/api.dart';
 import 'package:PiliPlus/http/constants.dart';
+import 'package:PiliPlus/http/sponsor_block.dart';
 import 'package:PiliPlus/models/common/account_type.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/accounts/account.dart';
@@ -43,6 +44,10 @@ class AccountManager extends Interceptor {
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
     final path = options.path;
+
+    if (options.extra['skipCookie'] == true) {
+      return handler.next(options);
+    }
 
     final account = _bindRequestAccount(options);
 
@@ -140,7 +145,9 @@ class AccountManager extends Interceptor {
       return handler.next(err);
     }
 
-    if (options.method != 'POST') toast(err);
+    if (options.method != 'POST' && options.extra['silentError'] != true) {
+      toast(err);
+    }
 
     if (err.response case final res?) {
       if (_boundRequestAccount(options) case final account?) {
@@ -216,6 +223,7 @@ class AccountManager extends Interceptor {
 
   static bool _skipCookie(String path) {
     return path.startsWith(blockServer) ||
+        SponsorBlock.isSponsorBlockUrl(path) ||
         path.contains('hdslb.com') ||
         path.contains('biliimg.com');
   }

@@ -7,4 +7,12 @@ enum ActionType {
 
   final String title;
   const ActionType(this.title);
+
+  static ActionType? safeFromName(String? name) {
+    if (name == null) return null;
+    for (final value in values) {
+      if (value.name == name) return value;
+    }
+    return null;
+  }
 }
