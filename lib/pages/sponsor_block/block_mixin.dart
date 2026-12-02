@@ -24,12 +24,20 @@ import 'package:media_kit/media_kit.dart';
 
 class SponsorUndoItem {
   SponsorUndoItem({
-    required this.segment,
+    SegmentModel? segment,
+    List<SegmentModel>? segments,
     required this.unskipMs,
     this.speedUpRate,
-  });
+  }) : assert(
+         (segments != null && segments.isNotEmpty) || segment != null,
+         'Either segment or non-empty segments must be provided',
+       ),
+       segments = List.unmodifiable(
+         segments != null && segments.isNotEmpty ? segments : [segment!],
+       );
 
-  final SegmentModel segment;
+  final List<SegmentModel> segments;
+  SegmentModel get segment => segments.first;
   final int unskipMs;
   final double? speedUpRate;
 }
@@ -67,7 +75,22 @@ mixin BlockMixin on GetxController {
   final Set<String> _activeMuteUuids = <String>{};
   final Set<String> _trackedUuids = <String>{};
 
+  bool _isSkipInFlight = false;
+  bool _isUnskipInFlight = false;
+  int _skipGeneration = 0;
+  String? _lastSkippedSegmentKey;
+  int? _lastSkipStartMs;
+  int? _lastSkipTargetMs;
+  DateTime? _lastSkipAt;
+  final Set<String> _tailSuppressedUuids = <String>{};
+  final Set<String> _unskipProtectedKeys = <String>{};
+  DateTime? _unskipProtectedUntil;
+
   bool _isSpeedUpActive = false;
+  bool _isApplyingSpeedUp = false;
+  bool _isRestoringSpeedUp = false;
+  bool _speedUpRestoreRequested = false;
+  int _speedUpGeneration = 0;
   double? _speedUpOriginalRate;
   double? _speedUpTargetRate;
   int _speedUpStartMs = 0;
@@ -78,6 +101,10 @@ mixin BlockMixin on GetxController {
   String? _currentBvid;
   int? _currentCid;
 
+  static String _segmentKey(SegmentModel item) => item.uuid.isNotEmpty
+      ? item.uuid
+      : '${item.segmentType.name}:${item.segment.$1}-${item.segment.$2}';
+
   RxString? get videoLabel => null;
   Player? get player;
   bool get autoPlay;
@@ -85,6 +112,7 @@ mixin BlockMixin on GetxController {
   bool get preInitPlayer;
   int get currPosInMilliseconds;
   bool get isFullScreen => false;
+  bool get isPlayerReadyForBlock => true;
 
   bool get isUgc;
   bool get isFileSource => false;
@@ -165,8 +193,29 @@ mixin BlockMixin on GetxController {
     }
   }
 
+  void _rebuildSegmentProgressIfNeeded([num? durationHint]) {
+    if (segmentProgressList.isNotEmpty || _segmentList.isEmpty) return;
+    final duration =
+        durationHint ?? timeLength ?? player?.state.duration.inMilliseconds;
+    if (duration != null && duration > 0) {
+      segmentProgressList.addAll(
+        _segmentList.map((e) {
+          final start = (e.segment.$1 / duration).clamp(0.0, 1.0);
+          final end = (e.segment.$2 / duration).clamp(0.0, 1.0);
+          return Segment(
+            start: start,
+            end: end,
+            color: blockConfig._getColor(e.segmentType),
+          );
+        }),
+      );
+    }
+  }
+
   Future<void> initSkip() async {
     if (isClosed) return;
+    if (!isPlayerReadyForBlock) return;
+    _rebuildSegmentProgressIfNeeded();
     if (_segmentList.isNotEmpty && player != null) {
       _blockListener?.cancel();
       _blockListener = player!.stream.position.listen(_onPosChanged);
@@ -189,9 +238,10 @@ mixin BlockMixin on GetxController {
     if (_isSBMuted) {
       _isSBMuted = false;
       _activeMuteUuids.clear();
-      if (!isPlayerManuallyMuted) {
-        setSponsorMuted(false);
-      }
+      // Always clear mpv's sponsor mute flag; manual player mute uses volume=0
+      // independently, so leaving mpv mute='yes' would permanently silence audio
+      // after the user unmutes.
+      setSponsorMuted(false);
     }
   }
 
@@ -211,9 +261,12 @@ mixin BlockMixin on GetxController {
     bool markManualCancelled = false,
   }) async {
     if (!_isSpeedUpActive) return;
+    final wasApplying = _isApplyingSpeedUp;
     final originalRate = _speedUpOriginalRate;
     final segments = _speedUpSegments;
+    ++_speedUpGeneration;
     _isSpeedUpActive = false;
+    _isApplyingSpeedUp = false;
     _speedUpOriginalRate = null;
     _speedUpTargetRate = null;
     _speedUpStartMs = 0;
@@ -227,10 +280,19 @@ mixin BlockMixin on GetxController {
       }
     }
     if (restoreRate && originalRate != null) {
+      if (wasApplying) {
+        // Defer restore until the in-flight setPlaybackSpeed(targetRate) settles,
+        // avoiding a race where restore short-circuits before targetRate applies.
+        _speedUpRestoreRequested = true;
+        return;
+      }
+      _isRestoringSpeedUp = true;
       try {
         await setPlaybackSpeed(originalRate);
       } catch (e) {
         if (kDebugMode) debugPrint('failed to restore speed: $e');
+      } finally {
+        _isRestoringSpeedUp = false;
       }
     }
   }
@@ -240,14 +302,17 @@ mixin BlockMixin on GetxController {
     int startMs,
     int endMs,
   ) async {
-    if (_isSpeedUpActive) return;
+    if (_isSpeedUpActive || _isApplyingSpeedUp || _isRestoringSpeedUp) return;
     final originalRate = currentPlaybackSpeed;
     final targetRate = computeSpeedUpRate(
       blockConfig.speedUpRate,
       originalRate,
     );
 
+    final gen = ++_speedUpGeneration;
     _isSpeedUpActive = true;
+    _isApplyingSpeedUp = true;
+    _speedUpRestoreRequested = false;
     _speedUpOriginalRate = originalRate;
     _speedUpTargetRate = targetRate;
     _speedUpStartMs = startMs;
@@ -258,10 +323,33 @@ mixin BlockMixin on GetxController {
       await setPlaybackSpeed(targetRate);
     } catch (e) {
       if (kDebugMode) debugPrint('failed to set speedup rate: $e');
-      _isSpeedUpActive = false;
-      _speedUpOriginalRate = null;
-      _speedUpTargetRate = null;
-      _speedUpSegments = const [];
+      _speedUpRestoreRequested = false;
+      if (gen == _speedUpGeneration) {
+        _isSpeedUpActive = false;
+        _isApplyingSpeedUp = false;
+        _speedUpOriginalRate = null;
+        _speedUpTargetRate = null;
+        _speedUpSegments = const [];
+      }
+      return;
+    }
+
+    if (gen == _speedUpGeneration) {
+      _isApplyingSpeedUp = false;
+    }
+
+    if (isClosed || gen != _speedUpGeneration || !_isSpeedUpActive) {
+      if (_speedUpRestoreRequested) {
+        _speedUpRestoreRequested = false;
+        _isRestoringSpeedUp = true;
+        try {
+          await setPlaybackSpeed(originalRate);
+        } catch (e) {
+          if (kDebugMode) debugPrint('failed to restore speed: $e');
+        } finally {
+          _isRestoringSpeedUp = false;
+        }
+      }
       return;
     }
 
@@ -272,7 +360,7 @@ mixin BlockMixin on GetxController {
     }
 
     final notice = SponsorUndoItem(
-      segment: segments.first,
+      segments: segments,
       unskipMs: startMs,
       speedUpRate: targetRate,
     );
@@ -286,6 +374,9 @@ mixin BlockMixin on GetxController {
   @visibleForTesting
   SegmentModel segmentForTest(int index) => _segmentList[index];
 
+  @visibleForTesting
+  SponsorUndoItem? lastUndoItemForTest;
+
   void _onPosChanged(Duration position) {
     if (isClosed) return;
     if (isChannelWhitelisted) {
@@ -297,10 +388,39 @@ mixin BlockMixin on GetxController {
     }
 
     final msPos = position.inMilliseconds;
+    final now = DateTime.now();
 
-    // Reset manual cancellation and skipManually visibility once user leaves segment range.
+    if (_lastSkippedSegmentKey != null &&
+        ((_lastSkipTargetMs != null && msPos >= _lastSkipTargetMs! - 200) ||
+            (_lastSkipStartMs != null && msPos < _lastSkipStartMs! - 300))) {
+      _lastSkippedSegmentKey = null;
+      _lastSkipStartMs = null;
+      _lastSkipTargetMs = null;
+      _lastSkipAt = null;
+    }
+
+    if (_unskipProtectedKeys.isNotEmpty &&
+        _unskipProtectedUntil != null &&
+        now.isAfter(_unskipProtectedUntil!)) {
+      _unskipProtectedKeys.clear();
+      _unskipProtectedUntil = null;
+    }
+
+    // Reset manual cancellation, tail suppression, and skipManually visibility once appropriate.
     for (final item in _segmentList) {
-      if (msPos < item.segment.$1 - 300 || msPos >= item.segment.$2 + 500) {
+      final key = _segmentKey(item);
+      if (msPos < item.segment.$1 - 300) {
+        _tailSuppressedUuids.remove(key);
+      }
+      if (!_isUnskipInFlight &&
+          _unskipProtectedKeys.contains(key) &&
+          msPos >= item.segment.$1 - 300 &&
+          msPos < item.segment.$2) {
+        _unskipProtectedKeys.remove(key);
+      }
+      if (!_isUnskipInFlight &&
+          !_unskipProtectedKeys.contains(key) &&
+          (msPos < item.segment.$1 - 300 || msPos >= item.segment.$2 + 500)) {
         item.manualCancelled = false;
       }
       if (item.skipType == SkipType.skipManually &&
@@ -312,7 +432,8 @@ mixin BlockMixin on GetxController {
     // 1. Handle active speed-up session.
     if (_isSpeedUpActive) {
       final targetRate = _speedUpTargetRate;
-      if (targetRate != null &&
+      if (!_isApplyingSpeedUp &&
+          targetRate != null &&
           (currentPlaybackSpeed - targetRate).abs() > 0.12) {
         // User manually changed playback rate externally; keep user's choice.
         _deactivateSpeedUp(restoreRate: false, markManualCancelled: true);
@@ -336,26 +457,29 @@ mixin BlockMixin on GetxController {
     SegmentModel? activeAutoMute;
     for (final item in _segmentList) {
       if (item.actionType != ActionType.mute) continue;
+      final key = _segmentKey(item);
       final inside = msPos >= item.segment.$1 && msPos < item.segment.$2;
       if (!inside) {
-        _activeMuteUuids.remove(item.uuid);
+        _activeMuteUuids.remove(key);
         continue;
       }
       if (item.manualCancelled) {
-        _activeMuteUuids.remove(item.uuid);
+        _activeMuteUuids.remove(key);
         continue;
       }
       switch (item.skipType) {
         case SkipType.alwaysSkip:
           activeAutoMute ??= item;
         case SkipType.skipOnce:
-          if (!item.hasSkipped || _activeMuteUuids.contains(item.uuid)) {
+          if (!item.hasSkipped || _activeMuteUuids.contains(key)) {
             item.hasSkipped = true;
-            _activeMuteUuids.add(item.uuid);
+            _activeMuteUuids.add(key);
             activeAutoMute ??= item;
           }
         case SkipType.skipManually:
-          if (!item.hasSkipped) {
+          if (_activeMuteUuids.contains(key)) {
+            activeAutoMute ??= item;
+          } else if (!item.hasSkipped) {
             item.hasSkipped = true;
             onAddItem(item);
           }
@@ -379,8 +503,14 @@ mixin BlockMixin on GetxController {
       }
     }
 
-    // 3. Handle ActionType.skip segments when not currently in a speed-up session.
-    if (_isSpeedUpActive) return;
+    // 3. Handle ActionType.skip segments when not currently skipping/unskipping/speeding up.
+    if (_isSpeedUpActive ||
+        _isApplyingSpeedUp ||
+        _isRestoringSpeedUp ||
+        _isSkipInFlight ||
+        _isUnskipInFlight) {
+      return;
+    }
 
     for (int i = 0; i < _segmentList.length; i++) {
       final item = _segmentList[i];
@@ -392,6 +522,14 @@ mixin BlockMixin on GetxController {
         case SkipType.skipOnce:
           if (item.manualCancelled) continue;
           if (item.skipType == SkipType.skipOnce && item.hasSkipped) continue;
+          final key = _segmentKey(item);
+          if (_tailSuppressedUuids.contains(key)) continue;
+          if (_lastSkippedSegmentKey == key &&
+              _lastSkipAt != null &&
+              now.difference(_lastSkipAt!) <
+                  const Duration(milliseconds: 1200)) {
+            continue;
+          }
           final merged = computeMergedSkipEnd(_segmentList, i);
           final durMs = videoDurationMs;
           final targetMs = durMs > 0 && merged.endMs > durMs
@@ -402,6 +540,11 @@ mixin BlockMixin on GetxController {
           } else {
             for (final seg in merged.segments) {
               seg.hasSkipped = true;
+            }
+            if (durMs > 0 && targetMs >= durMs - 500) {
+              for (final seg in merged.segments) {
+                _tailSuppressedUuids.add(_segmentKey(seg));
+              }
             }
             onSkip(
               item,
@@ -447,22 +590,11 @@ mixin BlockMixin on GetxController {
         }
         _segmentList.sort();
 
-        if (duration != null && duration > 0) {
-          segmentProgressList.addAll(
-            _segmentList.map((e) {
-              final start = (e.segment.$1 / duration).clamp(0.0, 1.0);
-              final end = (e.segment.$2 / duration).clamp(0.0, 1.0);
-              return Segment(
-                start: start,
-                end: end,
-                color: blockConfig._getColor(e.segmentType),
-              );
-            }),
-          );
-        }
+        _rebuildSegmentProgressIfNeeded(duration);
 
         if (_blockListener == null &&
             player != null &&
+            isPlayerReadyForBlock &&
             (autoPlay || preInitPlayer)) {
           initSkip();
         }
@@ -541,25 +673,47 @@ mixin BlockMixin on GetxController {
     List<SegmentModel>? mergedSegments,
   }) async {
     final destMs = targetMs ?? item.segment.$2;
+    final gen = ++_skipGeneration;
+    final key = _segmentKey(item);
+    _isSkipInFlight = true;
     try {
       await seekTo(Duration(milliseconds: destMs));
+      if (isClosed || gen != _skipGeneration) return;
+      _lastSkippedSegmentKey = key;
+      _lastSkipStartMs = item.segment.$1;
+      _lastSkipTargetMs = destMs;
+      _lastSkipAt = DateTime.now();
       if (isSkip) {
         _skipToast(item, mergedSegments: mergedSegments);
         if (unskipMs != null &&
             item.actionType == ActionType.skip &&
             (item.skipType == SkipType.alwaysSkip ||
                 item.skipType == SkipType.skipOnce)) {
-          onAddItem(SponsorUndoItem(segment: item, unskipMs: unskipMs));
+          final undoItem = SponsorUndoItem(
+            segments: mergedSegments ?? [item],
+            unskipMs: unskipMs,
+          );
+          lastUndoItemForTest = undoItem;
+          onAddItem(undoItem);
         }
       } else {
         _showBlockToast('已跳至${item.segmentType.shortTitle}');
       }
     } catch (e) {
+      if (isClosed || gen != _skipGeneration) return;
+      _lastSkippedSegmentKey = key;
+      _lastSkipStartMs = item.segment.$1;
+      _lastSkipTargetMs = destMs;
+      _lastSkipAt = DateTime.now();
       if (kDebugMode) debugPrint('failed to skip: $e');
       if (isSkip) {
         _showBlockToast('${item.segmentType.shortTitle}片段跳过失败');
       } else {
         _showBlockToast('跳转失败');
+      }
+    } finally {
+      if (gen == _skipGeneration) {
+        _isSkipInFlight = false;
       }
     }
   }
@@ -570,19 +724,47 @@ mixin BlockMixin on GetxController {
       _showBlockToast('已取消倍速跳过');
       return;
     }
-    undoItem.segment.manualCancelled = true;
-    await seekTo(Duration(milliseconds: undoItem.unskipMs));
-    _showBlockToast('已撤销跳过');
+    final gen = ++_skipGeneration;
+    _isUnskipInFlight = true;
+    _isSkipInFlight = false;
+    _lastSkippedSegmentKey = null;
+    _lastSkipStartMs = null;
+    _lastSkipTargetMs = null;
+    _lastSkipAt = null;
+    for (final seg in undoItem.segments) {
+      seg.manualCancelled = true;
+      _tailSuppressedUuids.remove(_segmentKey(seg));
+    }
+    try {
+      await seekTo(Duration(milliseconds: undoItem.unskipMs));
+      if (isClosed || gen != _skipGeneration) return;
+      for (final seg in undoItem.segments) {
+        seg.manualCancelled = true;
+        _unskipProtectedKeys.add(_segmentKey(seg));
+      }
+      _unskipProtectedUntil = DateTime.now().add(
+        const Duration(milliseconds: 1200),
+      );
+      _showBlockToast('已撤销跳过');
+    } catch (e) {
+      if (kDebugMode) debugPrint('failed to unskip: $e');
+    } finally {
+      if (gen == _skipGeneration) {
+        _isUnskipInFlight = false;
+      }
+    }
   }
 
   void onManualMuteToggle(SegmentModel item) {
+    final key = _segmentKey(item);
     if (_isSBMuted) {
       item.manualCancelled = true;
       _restoreMuteState();
       _showBlockToast('已取消静音');
     } else {
+      item.manualCancelled = false;
       _isSBMuted = true;
-      _activeMuteUuids.add(item.uuid);
+      _activeMuteUuids.add(key);
       setSponsorMuted(true);
       _showBlockToast('已静音${item.segmentType.shortTitle}片段');
       _trackViewed(item);
@@ -1032,6 +1214,17 @@ mixin BlockMixin on GetxController {
 
   void resetBlock() {
     cancelBlockListener();
+    ++_skipGeneration;
+    _isSkipInFlight = false;
+    _isUnskipInFlight = false;
+    _lastSkippedSegmentKey = null;
+    _lastSkipStartMs = null;
+    _lastSkipTargetMs = null;
+    _lastSkipAt = null;
+    _tailSuppressedUuids.clear();
+    _unskipProtectedKeys.clear();
+    _unskipProtectedUntil = null;
+    lastUndoItemForTest = null;
     videoLabel?.value = '';
     _segmentList.clear();
     segmentProgressList.clear();

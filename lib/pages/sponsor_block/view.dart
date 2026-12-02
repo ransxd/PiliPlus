@@ -33,6 +33,7 @@ class SponsorBlockPage extends StatefulWidget {
 class _SponsorBlockPageState extends State<SponsorBlockPage> {
   final _url = 'https://github.com/hanydd/BilibiliSponsorBlock';
   final _textController = TextEditingController();
+  bool _enableSponsorBlock = Pref.enableSponsorBlock;
   double _blockLimit = Pref.blockLimit;
   final _blockSettings = Pref.blockSettings;
   final List<Color> _blockColor = Pref.blockColor;
@@ -732,17 +733,14 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                 child: const Text('全部检测'),
               ),
               TextButton(
-                onPressed: () {
-                  Get.back();
-                  mirrorInputCtr.dispose();
-                },
+                onPressed: Get.back,
                 child: const Text('关闭'),
               ),
             ],
           );
         },
       ),
-    );
+    ).whenComplete(mirrorInputCtr.dispose);
   }
 
   Widget _blockServerItem(
@@ -909,6 +907,38 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     );
   }
 
+  Widget _enableSponsorBlockItem(
+    TextStyle titleStyle,
+    TextStyle subTitleStyle,
+  ) => Builder(
+    builder: (context) {
+      void update() {
+        setState(() {
+          _enableSponsorBlock = !_enableSponsorBlock;
+          setting.put(SettingBoxKey.enableSponsorBlock, _enableSponsorBlock);
+        });
+      }
+
+      return ListTile(
+        dense: true,
+        onTap: update,
+        title: Text('启用空降助手', style: titleStyle),
+        subtitle: Text(
+          '默认开启并自动跳过赞助（Sponsor）片段（新打开视频生效）',
+          style: subTitleStyle,
+        ),
+        trailing: Transform.scale(
+          alignment: Alignment.centerRight,
+          scale: 0.8,
+          child: Switch(
+            value: _enableSponsorBlock,
+            onChanged: (val) => update(),
+          ),
+        ),
+      );
+    },
+  );
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -939,6 +969,10 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
       body: CustomScrollView(
         slivers: [
           dividerL,
+          SliverToBoxAdapter(
+            child: _enableSponsorBlockItem(titleStyle, subTitleStyle),
+          ),
+          sliverDivider,
           SliverToBoxAdapter(child: _serverStatusItem(theme, titleStyle)),
           sliverDivider,
           SliverToBoxAdapter(

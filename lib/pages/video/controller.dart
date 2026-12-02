@@ -49,6 +49,7 @@ import 'package:PiliPlus/pages/video/send_danmaku/view.dart';
 import 'package:PiliPlus/pages/video/widgets/header_control.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
+import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/services/download/download_service.dart';
@@ -116,6 +117,7 @@ class VideoDetailController extends GetxController
 
   // 请求返回的视频信息
   late PlayUrlModel data;
+  int? _playUrlTimeLength;
   final RxBool videoState = false.obs;
 
   /// 播放器配置 画质 音质 解码格式
@@ -354,6 +356,8 @@ class VideoDetailController extends GetxController
 
   void initFileSource(BiliDownloadEntryInfo entry) {
     this.entry = entry;
+    data = PlayUrlModel(timeLength: entry.totalTimeMilli);
+    _playUrlTimeLength = entry.totalTimeMilli;
     // block
     _initLocalSkipIfNeeded();
     // viewPoint
@@ -393,7 +397,6 @@ class VideoDetailController extends GetxController
     } else {
       defaultST = Duration.zero;
     }
-    data = PlayUrlModel(timeLength: entry.totalTimeMilli);
     _setVideoHeight();
   }
 
@@ -569,7 +572,18 @@ class VideoDetailController extends GetxController
   @override
   late final RxString videoLabel = ''.obs;
   @override
-  int? get timeLength => data.timeLength;
+  int? get timeLength {
+    if (_playUrlTimeLength != null) return _playUrlTimeLength;
+    if (isFileSource) return entry.totalTimeMilli;
+    final playerDur = plPlayerController.durationInMilliseconds;
+    return playerDur > 0 ? playerDur : null;
+  }
+
+  @override
+  bool get isPlayerReadyForBlock =>
+      !plPlayerController.processing &&
+      plPlayerController.dataStatus.loaded &&
+      plPlayerController.cid == cid.value;
   @override
   BlockConfigMixin get blockConfig => plPlayerController;
   @override
@@ -611,8 +625,7 @@ class VideoDetailController extends GetxController
   @override
   bool get isPlayerManuallyMuted => plPlayerController.isMuted;
   @override
-  void setSponsorMuted(bool muted) =>
-      plPlayerController.setSponsorMuted(muted);
+  void setSponsorMuted(bool muted) => plPlayerController.setSponsorMuted(muted);
   @override
   double get currentPlaybackSpeed => plPlayerController.playbackSpeed;
   @override
@@ -938,6 +951,9 @@ class VideoDetailController extends GetxController
 
   @pragma('vm:prefer-inline')
   Future<void> _queryVideoUrl(bool fromReset, bool autoFullScreenFlag) async {
+    if (!fromReset) {
+      _playUrlTimeLength = null;
+    }
     if (plPlayerController.enableSponsorBlock && isBlock && !fromReset) {
       querySponsorBlock(bvid: bvid, cid: cid.value);
     }
@@ -959,6 +975,7 @@ class VideoDetailController extends GetxController
 
     if (result case Success(:final response)) {
       data = response;
+      _playUrlTimeLength = response.timeLength;
       if (data.dash != null) await _supplementVideoQualities();
 
       languages.value = data.language?.items;
@@ -1496,8 +1513,17 @@ class VideoDetailController extends GetxController
   bool onSkipSegment() {
     try {
       if (plPlayerController.enableBlock) {
-        if (listData.lastOrNull case final SegmentModel item) {
-          onSkip(item);
+        final item = listData.lastOrNull;
+        if (item is SponsorUndoItem) {
+          unskipSegment(item);
+          onRemoveItem(listData.indexOf(item), item);
+          return true;
+        } else if (item is SegmentModel) {
+          if (item.actionType == ActionType.mute) {
+            onManualMuteToggle(item);
+          } else {
+            onSkip(item);
+          }
           onRemoveItem(listData.indexOf(item), item);
           return true;
         }

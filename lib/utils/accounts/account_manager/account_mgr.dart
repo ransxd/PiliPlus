@@ -243,9 +243,13 @@ class AccountManager extends Interceptor {
   }
 
   static Account? _boundRequestAccount(RequestOptions options) {
+    if (options.extra['skipCookie'] == true) {
+      return null;
+    }
     final path = options.path;
-    final account = options.extra['account'] as Account;
-    if (account is NoAccount ||
+    final account = options.extra['account'] as Account?;
+    if (account == null ||
+        account is NoAccount ||
         path.startsWith(HttpString.appBaseUrl) ||
         _skipCookie(path)) {
       return null;
