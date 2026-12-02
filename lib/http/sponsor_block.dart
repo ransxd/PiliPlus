@@ -151,24 +151,22 @@ abstract final class SponsorBlock {
     if (res.statusCode == 200 && res.data is List) {
       final list = res.data as List;
       final cidStr = cid.toString();
+      final segments = <SegmentItemModel>[];
       for (final item in list) {
         if (item is Map && item['videoID']?.toString() == bvid) {
           final rawSegments = item['segments'];
           if (rawSegments is List) {
-            final segments = rawSegments
-                .whereType<Map<String, dynamic>>()
-                .where((seg) {
-                  final segCid = seg['cid']?.toString();
-                  return segCid == null || segCid.isEmpty || segCid == cidStr;
-                })
-                .map(SegmentItemModel.fromJson)
-                .toList();
-            if (segments.isNotEmpty) {
-              return Success(segments);
+            for (final seg in rawSegments.whereType<Map<String, dynamic>>()) {
+              final segCid = seg['cid']?.toString();
+              if (segCid == null || segCid.isEmpty || segCid == cidStr) {
+                segments.add(SegmentItemModel.fromJson(seg));
+              }
             }
           }
-          return const Error('未找到数据', code: 404);
         }
+      }
+      if (segments.isNotEmpty) {
+        return Success(segments);
       }
       return const Error('未找到数据', code: 404);
     }
